@@ -32,7 +32,7 @@ set Lista [join $SerialList ""]
 # \\\n is required because of FMG 70 character limitation https://community.fortinet.com/fortimanager-27/technical-tip-overcoming-fortimanager-70-character-limit-for-tcl-scripts-211132
 
 #Fields https://community.fortinet.com/fortigate-3/technical-tip-fortigate-certificate-enrollment-using-scep-with-a-specific-source-ip-176971
-set scep [exec "execute vpn certificate local generate\\\n rsa <LocalName> <KEYSIZE>\\\n $hostname <Country> <State/Province>\\\n <City> <Org> <OU>\\\n \"<ADMEMAIL>\"\\\n $List\\\n <SCEPURL>\\\n <SCEPPASS>\\\n <SRCIP>" "# " 30]
+set scep [exec "execute vpn certificate local generate\\\n rsa <CERTNAME> <KEYSIZE>\\\n $hostname <Country> <State/Province>\\\n <City> <Org> <OU>\\\n \"<ADMMAIL>\"\\\n $Lista <SCEPURL>\\\n <PASS> <SRCIP>\n" "# " 15]
 puts $scep
 
 
