@@ -1,82 +1,127 @@
-import requests
-import urllib3
+#!/usr/bin/env python3
+"""Compare the current configuration of an ADOM with one of its revisions.
+
+FortiManager builds the diff asynchronously: ``/cache/diff/start`` returns a
+token, ``/cache/diff/get/summary`` reports progress and
+``/cache/diff/get/detail/obj/all objs`` finally returns the changed objects.
+The polling loop is bounded so a diff that never completes can no longer spin
+against the appliance forever.
+"""
+
+import argparse
+import csv
 import sys
-import json
-import pandas
+import time
 
-#tested with quests 2.32.4 and urllib3 2.5.0
+from fmg_api import DEFAULT_TIMEOUT, PASSWORD_ENV_VAR, FmgClient, FmgError, password_from_env_or_prompt
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+POLL_ATTEMPTS = 120
+POLL_INTERVAL = 1.0
 
-def createParams(id=1,method="",data={},url="",session=""):
-    params = [{"data": data, "url": url}]
-    req = {"id": id, "method": method, "params": params, "session": session}
-    return json.dumps(req)
+DESCRIPTION = """\
+List (or save to CSV) the objects that differ between the current configuration
+of an ADOM and one of its stored revisions.
 
-def createParamsDiff(id=1,method="",token="",url="",session=""):
-    params = [{"token": token, "url": url}]
-    req = {"id": id, "method": method, "params": params, "session": session}
-    return json.dumps(req)
+USAGE:
+    revisionDiffAdom.py <host> <user> [password] <adom> <revision_id> [-o changed.csv]
+"""
 
-def help():
-    structure = '''
-    USAGE:
-    
-    ./RevisionAdomAndDiff.py ip username password adom revision_id
 
-    #this script compares current adom configuration against an old adom revision diff identified by revision_id
+def wait_for_diff(client, token, attempts=POLL_ATTEMPTS, interval=POLL_INTERVAL):
+    """Block until the diff reaches 100%.
 
-    '''
-    print(structure)
-
-def logout(session):
-    requests.post(f'https://{ip}/jsonrpc', createParams(1,"exec",{},"/sys/logout",session), verify=False)
-
-def login(ip, user, password):
-    data = [{"user":user,"passwd":password}]
-    loginReq = requests.post(f'https://{ip}/jsonrpc', createParams(1,"exec",data,"/sys/login/user"), verify=False)
-    if loginReq.status_code == 200:
-        return loginReq.json()
-    else:
-        print("Login error")
-        exit(1)
-
-def getRevisionDiff(adom, revision_id, session, ip):
-    data = [{"dst": f"adom/{adom}","src": f"adom/{adom}/revision/{revision_id}"}]
-    token = requests.post(f'https://{ip}/jsonrpc', createParams(1,"exec", data, "/cache/diff/start", session), verify=False)
-    token = token.json()["result"][0]["data"]["token"]
-    finished = 0
-    while finished < 100:
-        result = requests.post(f'https://{ip}/jsonrpc', createParamsDiff(1, "exec",  token, "/cache/diff/get/summary", session), verify=False)
+    Gives up after ``attempts`` polls instead of hammering FortiManager
+    forever when the diff can never complete (unknown revision, expired token).
+    """
+    percent = 0
+    for _ in range(attempts):
+        summary = client.exec_token("/cache/diff/get/summary", token).get("data") or {}
         try:
-            finished = result.json()["result"][0]["data"]["percent"]
-        except:
-            pass
-    report = requests.post(f'https://{ip}/jsonrpc', createParamsDiff(1, "exec", token, "cache/diff/get/detail/obj/all objs", session), verify=False)
-    return report.json()["result"][0]["data"][0]["data"]
+            percent = int(summary.get("percent", 0))
+        except (TypeError, ValueError):
+            percent = 0
+        if percent >= 100:
+            return percent
+        time.sleep(interval)
+    raise FmgError(f"diff stayed at {percent}% after {attempts} polls")
 
-"""
-def getRevision(adom,revision_id,session,ip):
-    print(createParams(1,"get",{}, f"/sys/status", session))
-    summary = requests.post(f'https://{ip}/jsonrpc', createParams(1,"get",{}, f"/sys/status", session), verify=False)
-    print(summary.json())
-"""
+
+def get_revision_diff(client, adom, revision_id):
+    """Return the list of objects changed between ``revision_id`` and the ADOM."""
+    request = [{"dst": f"adom/{adom}", "src": f"adom/{adom}/revision/{revision_id}"}]
+    started = client.exec_("/cache/diff/start", request).get("data") or {}
+    token = started.get("token")
+    if not token:
+        raise FmgError("/cache/diff/start returned no diff token")
+    wait_for_diff(client, token)
+    detail = client.exec_token("/cache/diff/get/detail/obj/all objs", token).get("data") or []
+    if not detail:
+        return []
+    return detail[0].get("data") or []
+
+
+def changed_names(objects):
+    """Pull the object names out of the diff detail payload."""
+    names = []
+    for entry in objects:
+        if isinstance(entry, dict):
+            name = entry.get("name") or entry.get("mkey")
+            if name:
+                names.append(name)
+    return names
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description=DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("host", help="FortiManager address (IP or hostname)")
+    parser.add_argument("user", help="FortiManager admin user")
+    parser.add_argument(
+        "password",
+        nargs="?",
+        help="admin password; omit it to read " + PASSWORD_ENV_VAR + " or get prompted",
+    )
+    parser.add_argument("adom", help="ADOM to look at")
+    parser.add_argument("revision_id", help="revision id to compare the ADOM against")
+    parser.add_argument("-o", "--output", help="write the changed names to this CSV file")
+    parser.add_argument("--verify-tls", action="store_true", help="verify the FortiManager certificate")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"per-request timeout in seconds (default: {DEFAULT_TIMEOUT})",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="print polling progress")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    password = password_from_env_or_prompt(args.password)
+    try:
+        with FmgClient(args.host, timeout=args.timeout, verify_tls=args.verify_tls) as client:
+            client.login(args.user, password)
+            if args.verbose:
+                print(f"comparing adom/{args.adom} against revision {args.revision_id}")
+            objects = get_revision_diff(client, args.adom, args.revision_id)
+    except FmgError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    names = changed_names(objects)
+    if args.output:
+        with open(args.output, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["name"])
+            writer.writerows([[name] for name in names])
+        print(f"wrote {len(names)} changed object(s) to {args.output}")
+    else:
+        for name in names:
+            print(name)
+    return 0
+
 
 if __name__ == "__main__":
-    ip,user,password = "","",""
-    if len(sys.argv) < 5:
-        help()
-        quit()
-    ip,user,password = sys.argv[1],sys.argv[2],sys.argv[3]
-    adom,revision_id = sys.argv[4],sys.argv[5]
-    loginReq = login(ip, user, password)
-    session = loginReq["session"]
-    changedList = []
-    """ TO BE COMPLETED, DEFINE WHAT NEEDS TO BE WRITTEN TO FILE
-    f = open( 'file.csv', 'w')
-    for i in getRevisionDiff(adom, revision_id, session, ip):
-        changedList.append(i["name"])
-    f.write(changedList.__str__())
-    f.close
-    logout(session)
-    """
+    sys.exit(main())
